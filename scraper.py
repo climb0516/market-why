@@ -1,5 +1,5 @@
 # Created by 青云 on 2026/11/06.
-"""MarketWhy 抓取脚本：行情分时 + 中外财经快讯，检测行情异动并关联同时段新闻，输出 data.json。只用标准库。
+"""MarketWhy 抓取脚本：行情分时 + 中外财经快讯，检测行情异动并关联同时段新闻，输出 data.json（首屏）和 news.json / news-old.json（快讯库）。只用标准库。
 
 流程：
 1. 东方财富分时（1 分钟一个点，统一北京时间）→ 检测 30 分钟内涨跌超过阈值的异动段
@@ -16,6 +16,8 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 OUT = Path(__file__).with_name("data.json")
+OUT_N = Path(__file__).with_name("news.json")          # 近 24 小时快讯，页面用到时才加载
+OUT_O = Path(__file__).with_name("news-old.json")      # 更早的快讯，翻到或搜索时才加载
 OUT_A = Path(__file__).with_name("analysis.json")
 NOTES = Path(__file__).with_name("notes.json")      # 人工解读：在 Claude Code 里分析异动后写进来，key 为「品种id|异动开始时间戳」
 
@@ -30,6 +32,8 @@ CST = timezone(timedelta(hours=8))
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/128.0 Safari/537.36"}
 EM_UT = "fa5fd1943c7b386f172d6893dbfba10b"   # 东方财富行情接口的公开 ut 参数
+LATEST_IN_DATA = 200                          # data.json 里带多少条最新快讯；异动、大事引用到的另外保证都在
+VIX_MAX_AGE = 7                               # VIX 收盘最多允许多旧（天），再旧就算来源失效
 KEEP_HOURS = 48                               # 新闻保留时长
 WINDOW_MIN = 30                               # 异动检测回看窗口（分钟）
 NEWS_BEFORE, NEWS_AFTER = 25, 10              # 异动段前后多少分钟内的新闻算「同时段」
@@ -637,13 +641,33 @@ def theme_quotes():
 
 
 def vix():
-    """CBOE 官方延时行情（浏览器跨域不让调，只能由爬虫取）。"""
-    d = fetch_json("https://cdn-api.cboe.com/api/global/delayed_quotes/quotes/_VIX.json")["data"]
-    prev = d.get("prev_day_close") or d.get("close")
-    return {"name": "恐慌指数 VIX", "price": d["current_price"], "pct": round(d["price_change_percent"], 2),
-            "chg": d["price_change"], "prev": prev, "open": d.get("open"), "high": d.get("high"), "low": d.get("low"),
-            "time": int(datetime.fromisoformat(d["last_trade_time"]).replace(tzinfo=timezone(timedelta(hours=-5))).timestamp())
-            if d.get("last_trade_time") else None}
+    """VIX 每日收盘：美联储 FRED 的 VIXCLS 序列（数据由 CBOE 提供，通常晚一个交易日）。
+
+    CBOE 自己的延时行情和历史 CSV 从 2026-11 起都拦截程序访问（403），不再使用。
+    FRED 会断开伪装成浏览器的请求，所以这里不带浏览器 UA。
+    """
+    start = (datetime.now(CST) - timedelta(days=30)).strftime("%Y-%m-%d")
+    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id=VIXCLS&cosd={start}"
+    for i in range(3):
+        try:
+            text = urllib.request.urlopen(url, timeout=20).read().decode()
+            break
+        except Exception:
+            if i == 2:
+                raise
+            time.sleep(1.5 * (i + 1))
+    rows = []
+    for line in text.splitlines()[1:]:
+        day, _, v = line.partition(",")
+        try:
+            rows.append((day, float(v)))               # 休市日是空值或「.」，跳过
+        except ValueError:
+            continue
+    if len(rows) < 2:
+        raise RuntimeError("empty")
+    (_, prev), (day, price) = rows[-2:]
+    return {"name": "恐慌指数 VIX", "price": price, "prev": prev, "chg": round(price - prev, 2),
+            "pct": round((price / prev - 1) * 100, 2), "date": day, "via": "FRED"}
 
 
 # ── 看盘（A 股，参考财联社看盘页）────────────────────────────────────────────────
@@ -956,6 +980,20 @@ def run_source(spec):
         return info, []
 
 
+RULE_FLAGS = ("explain", "result", "opinion", "digest", "routine")     # 归因规则用的标记，每次运行都会重算，不写进文件
+
+
+def slim_news(n):
+    out = {k: v for k, v in n.items() if k not in RULE_FLAGS}
+    if out.get("summary") == out["title"]:             # 摘要和标题一样时页面本来就不显示
+        out["summary"] = ""
+    return out
+
+
+def dump(path, obj):
+    path.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")), "utf-8")
+
+
 def main():
     t0 = time.time()
     now = int(time.time())
@@ -973,7 +1011,13 @@ def main():
     # 保留 48 小时；分时数据还停在更早的交易日时（周末、节假日），保留到那段行情开始前 12 小时，异动原因才找得到
     pts_from = [m["pts"][0][0] for m in prev.get("markets", []) if m.get("pts")]
     keep_from = min([now - KEEP_HOURS * 3600] + [t - 12 * 3600 for t in pts_from])
-    pool = {n["id"]: n for n in prev.get("news", []) if n["ts"] >= keep_from}
+    stored = list(prev.get("news", []))
+    for f in (OUT_O, OUT_N):
+        try:
+            stored += json.loads(f.read_text("utf-8"))["news"] if f.exists() else []
+        except Exception as e:
+            print(f"✗ {f.name} 读不出来，跳过：{str(e)[:80]}")
+    pool = {n["id"]: n for n in stored if n["ts"] >= keep_from}
     fresh = 0
     for _, items in results:
         for n in items:
@@ -1006,13 +1050,16 @@ def main():
     except Exception as e:
         sources.append({"id": "themes", "name": "主题行情快照", "region": "data", "abbr": "主题", "color": "#888",
                         "paywall": False, "ok": False, "count": 0, "error": str(e)[:160]})
+    vix_info = {"id": "vix", "name": "恐慌指数 VIX 收盘（FRED）", "region": "data", "abbr": "VIX", "color": "#888",
+                "paywall": False, "ok": True, "count": 1, "error": ""}
     try:
-        quotes["cboe.VIX"] = vix()
-        sources.append({"id": "vix", "name": "CBOE 恐慌指数", "region": "data", "abbr": "VIX", "color": "#888",
-                        "paywall": False, "ok": True, "count": 1, "error": ""})
-    except Exception as e:
-        sources.append({"id": "vix", "name": "CBOE 恐慌指数", "region": "data", "abbr": "VIX", "color": "#888",
-                        "paywall": False, "ok": False, "count": 0, "error": str(e)[:160]})
+        quotes["cboe.VIX"] = v = vix()
+        age = (datetime.now(CST).date() - datetime.strptime(v["date"], "%Y-%m-%d").date()).days
+        if age > VIX_MAX_AGE:
+            vix_info.update(ok=False, error=f"数据停在 {v['date']}")
+    except Exception as e:                             # 沿用上一份，页面按 date 写明是哪天的收盘
+        vix_info.update(ok=False, count=0, error=str(e)[:160])
+    sources.append(vix_info)
 
     try:
         A = analysis()
@@ -1025,8 +1072,19 @@ def main():
         notes = {}
     alerts, streak = build_alerts(prev, sources, merrs, A, markets, notes, now)
 
+    # 首屏只带最新一批和被引用到的快讯，其余拆到 news.json（近 24 小时）、news-old.json（更早）
+    refs = {x["id"] for m in markets for mv in m["moves"] for x in mv["news"]} | {i for e in events for i in e["refs"]}
+    slim = [slim_news(n) for n in news_list]
+    day_ago = now - 24 * 3600
+    heat = {}                                          # 因素热度：近 24 小时各因素的重要度合计，页面不必为它加载整个快讯库
+    for n in news_list:
+        if n["ts"] >= day_ago and n["imp"] >= 1:
+            for f in n["factors"]:
+                heat[f] = heat.get(f, 0) + n["imp"]
+    updated = datetime.now(CST).isoformat(timespec="seconds")
+
     data = {
-        "updated": datetime.now(CST).isoformat(timespec="seconds"),
+        "updated": updated,
         "alerts": alerts,
         "health": {"streak": streak},
         "factors": [{"key": k, "name": n, "weight": w} for k, n, w, _ in FACTORS],
@@ -1034,9 +1092,13 @@ def main():
         "markets": markets,
         "events": events,
         "quotes": quotes,
-        "news": news_list,
+        "heat": heat,
+        "news_total": len(slim),
+        "news": [n for i, n in enumerate(slim) if i < LATEST_IN_DATA or n["id"] in refs],
     }
-    OUT.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), "utf-8")
+    dump(OUT_N, {"updated": updated, "news": [n for n in slim if n["ts"] >= day_ago]})
+    dump(OUT_O, {"updated": updated, "news": [n for n in slim if n["ts"] < day_ago]})
+    dump(OUT, data)
 
     if A is not None:
         OUT_A.write_text(json.dumps(A, ensure_ascii=False, separators=(",", ":")), "utf-8")

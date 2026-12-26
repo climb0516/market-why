@@ -447,7 +447,7 @@
 
 <footer>
   异动按「30 分钟内涨跌超过阈值」检测，原因是同时段新闻按相关度匹配出来的可能因素，不构成因果判断或投资建议。<br>
-  数据：东方财富（行情）、CBOE、新浪财经、华尔街见闻、东方财富、同花顺、格隆汇、Bloomberg、Reuters、WSJ、FT、CNBC 等。收费媒体只展示标题与摘要。
+  数据：东方财富（行情）、美联储 FRED（VIX 每日收盘，CBOE 提供）、新浪财经、华尔街见闻、东方财富、同花顺、格隆汇、Bloomberg、Reuters、WSJ、FT、CNBC 等。收费媒体只展示标题与摘要。
 </footer>
 
 <nav class="tabbar">
@@ -681,7 +681,7 @@ function buildSummary() {
   if (ind.length > 1) lines.push(`<b>产业主题</b>：${esc(ind[0].name)} <b class="${cls(ind[0].pct)}">${sign(ind[0].pct.toFixed(2))}%</b> 表现最弱，${esc(ind.at(-1).name)} <b class="${cls(ind.at(-1).pct)}">${sign(ind.at(-1).pct.toFixed(2))}%</b> 相对最强`);
   const q = id => Q[id] || {};
   const p = v => v == null ? '—' : `<b class="${cls(v)}">${sign(v.toFixed(2))}%</b>`;
-  lines.push(`<b>大宗与避险</b>：布伦特原油 ${p(q('112.B00Y').pct)}，黄金 ${p(q('122.XAU').pct)}，恐慌指数 VIX ${q('cboe.VIX').price ?? '—'}（${p(q('cboe.VIX').pct)}）`);
+  lines.push(`<b>大宗与避险</b>：布伦特原油 ${p(q('112.B00Y').pct)}，黄金 ${p(q('122.XAU').pct)}，恐慌指数 VIX ${q('cboe.VIX').price ?? '—'}（${p(q('cboe.VIX').pct)}${vixDay() ? '，' + vixDay() : ''}）`);
   const top = D.events[0];
   if (top) lines.push(`<b>最受关注</b>：${esc(top.title)}（${top.refs.length} 家报道）${top.refs.slice(0, 3).map(id => cite(NEWS[id])).join('')}`);
   return { lines, cites };
@@ -706,8 +706,7 @@ function eventHtml(e, i) {
 function renderOverview() {
   const { lines, cites } = buildSummary();
   const mv = allMoves().sort((a, b) => Math.abs(b.mv.chg) / b.m.th - Math.abs(a.mv.chg) / a.m.th).slice(0, 8).sort((a, b) => b.mv.end - a.mv.end);
-  const since = nowTs() - 86400, cnt = {};
-  D.news.forEach(n => { if (n.ts >= since && n.imp >= 1) n.factors.forEach(f => cnt[f] = (cnt[f] || 0) + n.imp); });
+  const cnt = D.heat || {};
   const max = Math.max(1, ...Object.values(cnt));
   const g = TH.tabs.find(t => t.key === 'global'), industry = g.sections.find(s => s.kind === 'theme');
   const [ss, live] = usSession();
@@ -827,7 +826,44 @@ function feedItem(n, showSum = true) {
     ${showSum && n.summary && n.summary !== n.title ? `<div class="sm">${esc(n.summary)}</div>` : ''}
     <div class="ln">${srcBadge(n.src)}${n.factors.slice(0, 3).map(facTag).join('')}</div></div></div>`;
 }
+// ── 快讯库按需加载 ──
+// data.json 只带最新 200 条和被引用的；news.json 是近 24 小时全部，news-old.json 是更早的
+const NEWS_FILES = ['news.json', 'news-old.json'];
+let NEWS_LV = 0, newsJob = null, newsErr = false;
+function mergeNews(list) {
+  const m = new Map(D.news.map(n => [n.id, n]));
+  list.forEach(n => m.set(n.id, n));
+  D.news = [...m.values()].sort((a, b) => b.ts - a.ts);
+  NEWS = Object.fromEntries(m);
+}
+async function needNews(lv) {
+  while (NEWS_LV < lv) {
+    newsJob ||= fetch(NEWS_FILES[NEWS_LV] + '?t=' + encodeURIComponent(D.updated))
+      .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(d => { mergeNews(d.news); NEWS_LV++; newsErr = false; })
+      .finally(() => { newsJob = null; });
+    try { await newsJob; } catch (e) { newsErr = true; console.warn('[News] 快讯库加载失败', e); return false; }
+  }
+  return true;
+}
+const newsSpan = () => NEWS_LV < 2 ? '近 24 小时' : '近 48 小时';
+const olderBtn = () => NEWS_LV < 2 ? `<button class="more" data-older>${newsErr ? '快讯加载失败，点此重试' : NEWS_LV < 1 ? '快讯加载中…' : '加载更早的快讯'}</button>` : '';
+// 加载完把当前页的快讯补上；期间切走了就不管
+async function fillNews(lv) {
+  if (NEWS_LV >= lv) return;
+  const page = () => [state.tab, state.theme, state.stock, state.news].join('|'), at = page(), tab = state.tab;
+  await needNews(lv);
+  if (at !== page()) return;
+  if (tab === 'feed') redrawFeed(); else if (tab === 'news') renderNews(state.news); else repaint(tab);
+}
+function redrawFeed() {                           // 重画时保住搜索框的焦点和光标
+  const old = $('#q'), pos = document.activeElement === old ? old?.selectionStart : null;
+  renderFeed();
+  if (pos != null) { const q = $('#q'); q.focus(); q.setSelectionRange(pos, pos); }
+}
 function renderFeed() {
+  const want = state.q.trim() ? 2 : 1;             // 搜索要搜全部
+  if (NEWS_LV < want && !newsErr) setTimeout(() => fillNews(want));
   const q = state.q.trim().toLowerCase();
   const list = D.news.filter(n =>
     (state.lang === 'all' || (state.lang === 'zh') === (n.lang === 'zh')) &&
@@ -842,7 +878,7 @@ function renderFeed() {
   });
   baseView().innerHTML = `
     <div class="page"><div class="card">
-      <h2>${ic('news')}快讯 <small>${list.length} 条 · 近 48 小时 · 红条为重要</small></h2>
+      <h2>${ic('news')}快讯 <small>${list.length} 条 · ${newsSpan()} · 红条为重要</small></h2>
       <div class="filters">
         <input class="search" id="q" placeholder="搜索快讯（按 / 聚焦）" value="${esc(state.q)}">
         <div class="seg" id="segLang">${[['all', '全部'], ['zh', '中文'], ['en', '海外']].map(([k, t]) => `<button data-l="${k}" class="${state.lang === k ? 'on' : ''}">${t}</button>`).join('')}</div>
@@ -850,7 +886,7 @@ function renderFeed() {
       </div>
       <div class="filters">${D.factors.map(f => `<button class="chip ${state.factor === f.key ? 'on' : ''}" data-f="${f.key}" style="${state.factor === f.key ? `background:var(--f-${f.key})` : ''}">${esc(f.name)}</button>`).join('')}</div>
       ${html || '<div class="empty">没有符合条件的快讯</div>'}
-      ${list.length > state.limit ? `<button class="more" id="more">加载更多（还有 ${list.length - state.limit} 条）</button>` : ''}
+      ${list.length > state.limit ? `<button class="more" id="more">加载更多（还有 ${list.length - state.limit} 条）</button>` : olderBtn()}
     </div></div>`;
 }
 
@@ -886,6 +922,12 @@ async function fetchQuotes(ids, force = false) {
       .catch(() => {}));
   }
   await Promise.all(jobs);
+}
+// VIX 只有每日收盘：处处写明是哪天的；超过 7 天没更新就写「停在」
+function vixDay() {
+  const q = Q['cboe.VIX']; if (!q) return '';
+  const day = q.date || (q.time ? ymd(q.time) : ''); if (!day) return '';
+  return Date.now() - new Date(day + 'T00:00:00Z') > 8 * 86400e3 ? `数据停在 ${day}` : `${day.slice(5)} 收盘`;
 }
 const qName = id => Q[id]?.name || TH?.names[id] || id.split('.').pop();
 
@@ -930,7 +972,7 @@ function renderBoard(key) {
     if (sec.session === 'us') { const [t, live] = usSession(); right = `<span class="stt ${live ? 'live' : ''}"><i></i>${t}</span>`; }
     const body = sec.kind === 'quote'
       ? sec.items.map(it => { const q = Q[it.id] || {};
-          return `<div class="qc" data-stock="${it.id}"><div class="n">${esc(it.name)}</div><div class="r"><b class="num">${fmtP(q.price)}</b>${pctHtml(q.pct)}</div></div>`; }).join('')
+          return `<div class="qc" data-stock="${it.id}"><div class="n">${esc(it.name)}${it.id === 'cboe.VIX' && vixDay() ? `<small style="margin-left:6px;font-weight:400;color:var(--text-3)">${vixDay()}</small>` : ''}</div><div class="r"><b class="num">${fmtP(q.price)}</b>${pctHtml(q.pct)}</div></div>`; }).join('')
       : sec.items.map(k => { const t = TH.themes[k];
           return `<div class="tc" data-th="${k}"><div class="n">${themeIco(t)}<span>${esc(t.name)}</span></div>${pctHtml(themePct(t))}</div>`; }).join('');
     return `<section class="card"><div class="sec-h"><h2>${esc(sec.title)}</h2><div class="r">${right}</div></div><div class="cards">${body}</div></section>`;
@@ -964,7 +1006,7 @@ function newsFor(re, limit = 15) {
   }
   return out;
 }
-const newsListHtml = list => list.length ? list.map(n => feedItem(n, false)).join('') : '<div class="empty">近 48 小时快讯里没有相关消息</div>';
+const newsListHtml = list => (list.length ? list.map(n => feedItem(n, false)).join('') : NEWS_LV < 1 && !newsErr ? '' : `<div class="empty">${newsSpan()}快讯里没有相关消息</div>`) + olderBtn();
 function parentTab(themeKey) { return TH.tabs.find(t => t.sections.some(s => s.items.includes(themeKey)))?.key || 'global'; }
 const DETAIL = { chart: null, period: 'trend', id: null, profile: {}, news: {}, expand: false };
 
@@ -990,9 +1032,10 @@ function renderTheme(key, keep) {   // keep：30 秒刷新时只更新数字，�
       ${rows.map(({ id, q }) => `<tr data-stock="${id}"><td><div class="nm"><span class="mtag">${MKT_NAME[mktOf(id)] || ''}</span>${esc(qName(id))}<span class="cd">${esc(id.split('.')[1])}</span></div></td>
         <td class="num">${fmtP(q.price)}</td><td>${chgBlock(q.pct)}</td><td class="num hide-m" style="color:var(--text-2)">${fmtCap(q.cap, id)}</td></tr>`).join('')}
       </tbody></table></div>
-    <div class="card"><h2>相关快讯 <small>近 48 小时 · 按关键词匹配</small></h2>${newsListHtml(newsFor(kwRe(t.kw)))}</div>
+    <div class="card"><h2>相关快讯 <small>${newsSpan()} · 按关键词匹配</small></h2>${newsListHtml(newsFor(kwRe(t.kw)))}</div>
   </div>`;
   drawHeats(vw());
+  if (!keep) fillNews(1);
   if (keep) { if (keep.chart && vw().querySelector('#dchart')) vw().querySelector('#dchart').innerHTML = keep.chart; }
   else if (main) loadChart(main, 'trend', vw().querySelector('#dchart'));
 }
@@ -1069,7 +1112,7 @@ function renderStock(id, keep) {
   const q = Q[id] || {}, mk = mktOf(id), name = qName(id);
   const company = !!PROFILE_REPORT[mk];
   const inThemes = Object.entries(TH.themes).filter(([, t]) => themeIds(t).includes(id));
-  const stats = id.startsWith('cboe.') ? [['今开', fmtP(q.open)], ['最高', fmtP(q.high)], ['最低', fmtP(q.low)], ['昨收', fmtP(q.prev)]] : [
+  const stats = id.startsWith('cboe.') ? [['数据日期', vixDay() || '—'], ['上一交易日', fmtP(q.prev)]] : [
     ['今开', fmtP(q.open)], ['最高', fmtP(q.high)], ['最低', fmtP(q.low)], ['昨收', fmtP(q.prev)],
     ['成交额', fmtCap(q.amt, id)], ['总市值', fmtCap(q.cap, id)], ['市盈率', q.pe ? q.pe.toFixed(2) : '—'], ['换手率', q.turn != null ? q.turn.toFixed(2) + '%' : '—']];
   const kw = coreName(name), code = id.split('.')[1];
@@ -1081,7 +1124,7 @@ function renderStock(id, keep) {
         <h1>${esc(name)}<small>${mk ? `<span class="mtag">${MKT_NAME[mk]}</span> ` : ''}${esc(code)}${q.ind ? ' · ' + esc(q.ind) : ''}</small></h1>
         <div class="px"><b class="num">${fmtP(q.price)}</b>${q.chg != null ? `<span class="num ${cls(q.chg)}">${sign(+q.chg.toFixed(3))}</span>` : ''}${pctHtml(q.pct)}</div></div></div>
       <div class="stats num">${stats.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join('')}</div>
-      ${id.startsWith('cboe.') ? '<div class="hint" style="padding-top:12px">CBOE 官方延时行情，约 15 分钟更新一次，暂无图表</div>' : `
+      ${id.startsWith('cboe.') ? '<div class="hint" style="padding-top:12px">每日收盘价，不是实时行情：CBOE 提供、美联储 FRED 发布，通常晚一个交易日，暂无图表。<a href="https://fred.stlouisfed.org/series/VIXCLS" target="_blank" rel="noopener" style="color:var(--accent)">在 FRED 查看</a></div>' : `
       <div class="seg-row"><div class="seg" id="periods">${PERIODS.map(([k, l]) => `<button data-period="${k}" class="${DETAIL.period === k ? 'on' : ''}">${l}</button>`).join('')}</div>
         <span style="font-size:12px;color:var(--text-3)">${DETAIL.period === 'trend' ? '当日分时' : '前复权 · 最近 120 根'}</span></div>
       <div class="chart" id="dchart"><div class="skel skel-chart"></div></div>`}
@@ -1096,6 +1139,7 @@ function renderStock(id, keep) {
     if (keep.prof && vw().querySelector('#profile')) vw().querySelector('#profile').innerHTML = keep.prof;
     return;
   }
+  fillNews(1);
   if (!id.startsWith('cboe.')) loadChart(id, DETAIL.period, vw().querySelector('#dchart'));
   if (company) paintProfile(id, vw().querySelector('#profile'));
 }
@@ -1161,6 +1205,9 @@ async function refreshQuotes(force) {
   await fetchQuotes(ids, force);
   if (tab !== state.tab || key !== state.theme + '|' + state.stock) return;   // 请求期间已经切走了
   if (quoteSig(ids) === before) { console.debug('[Nav] 行情没变，不重画'); return; }
+  repaint(tab);
+}
+function repaint(tab) {
   // 在页面外渲染一份新内容（同一帧里换进换出，用户看不到），再把差异合并回当前页面
   const real = vw(), tmp = real.cloneNode(false);
   tmp.removeAttribute('id');
@@ -1172,6 +1219,7 @@ async function refreshQuotes(force) {
     else if (tab === 'theme') renderTheme(state.theme, {});
     else if (BOARDS.includes(tab)) renderBoard(tab);
     else if (tab === 'overview') renderOverview();
+    else if (tab === 'watch') renderWatch();
   } finally { RENDER_INTO = null; tmp.remove(); }
   // 只合并子节点：tmp 自己带着 visibility:hidden 等临时样式，morph 根节点会把它们抄到真实页面上，整页变得看不见
   if (sameShape(real, tmp)) { for (let i = 0; i < real.childNodes.length; i++) morph(real.childNodes[i], tmp.childNodes[i]); console.debug('[Nav] 行情变了，原地更新数字'); }
@@ -1202,9 +1250,14 @@ function reaction(n) {
 }
 function renderNews(id) {
   const n = NEWS[id];
+  if (!n && NEWS_LV < 2 && !newsErr) {             // 不在首屏那批里：先查近 24 小时，再查更早的
+    vw().innerHTML = '<div class="page"><div class="card"><div class="empty">加载中…</div></div></div>';
+    fillNews(NEWS_LV + 1);
+    return;
+  }
   if (!n) {
     vw().innerHTML = `<div class="page"><div><button class="back" data-back="">${ic('back')}返回</button></div>
-      <div class="card"><div class="empty">这条消息已超过 48 小时，不在本站快讯库里了</div></div></div>`;
+      <div class="card"><div class="empty">${newsErr ? '快讯库加载失败，稍后刷新再试' : '这条消息已超过 48 小时，不在本站快讯库里了'}</div></div></div>`;
     return;
   }
   const s = SRC[n.src] || {};
@@ -1323,6 +1376,7 @@ function rankTable(key) {
 }
 function renderWatch() {
   if (!A) { baseView().innerHTML = '<div class="page"><div class="card"><div class="empty">看盘数据还没生成，等下一次定时抓取后再来看</div></div></div>'; return; }
+  if (NEWS_LV < 1 && !newsErr) setTimeout(() => fillNews(1));
   const b = A.breadth, t = A.turnover;
   const live = D.news.filter(n => n.lang === 'zh' && n.ts > nowTs() - 36 * 3600 && /收评|午评|复盘|连板|涨停分析|盘面|板块点评|看盘|收盘[:：]|午盘|市场情绪|赚钱效应/.test(n.title));
   const seen = new Set(), liveU = live.filter(n => { const k = n.title.slice(0, 14); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 12);
@@ -1573,6 +1627,11 @@ document.addEventListener('click', e => {
   const f = t.closest('[data-f]');
   if (f) { state.factor = state.factor === f.dataset.f ? '' : f.dataset.f; state.limit = 80; setHash(); return renderFeed(); }
   if (t.closest('#chipImp')) { state.imp = !state.imp; state.limit = 80; return renderFeed(); }
+  if (t.closest('[data-older]')) {
+    const b = t.closest('[data-older]'), lv = newsErr ? NEWS_LV + 1 : 2;
+    b.textContent = '加载中…'; newsErr = false;
+    return fillNews(lv);
+  }
   if (t.closest('#more')) { state.limit += 120; return renderFeed(); }
 });
 let qTimer;
@@ -1664,6 +1723,7 @@ $('#btnSrc').onclick = () => {
 };
 
 async function load() {
+  const old = D;
   try {
     [D, TH] = await Promise.all(['data.json', 'themes.json'].map(f => fetch(f + '?t=' + Date.now()).then(r => r.json())));
     A = await fetch('analysis.json?t=' + Date.now()).then(r => r.ok ? r.json() : null).catch(() => null);
@@ -1671,6 +1731,10 @@ async function load() {
   } catch (e) { $('#view').innerHTML = `<div class="empty">数据加载失败：${esc(e.message)}</div>`; return; }
   Object.entries(D.quotes || {}).forEach(([id, q]) => { if (!qLive[id]) Q[id] = q; });   // 快照兜底，实时数据优先
   NEWS = Object.fromEntries(D.news.map(n => [n.id, n]));
+  if (old && NEWS_LV) {                                      // 已经加载过快讯库：保留，有新数据时补上近 24 小时那份
+    const fresh = D.news; D.news = old.news; mergeNews(fresh);
+    if (old.updated !== D.updated) fetch('news.json?t=' + encodeURIComponent(D.updated)).then(r => r.json()).then(d => mergeNews(d.news)).catch(() => {});
+  }
   SRC = Object.fromEntries(D.sources.map(s => [s.id, s]));
   FAC = Object.fromEntries(D.factors.map(f => [f.key, f]));
   const bad = D.sources.filter(s => !s.ok).length;
